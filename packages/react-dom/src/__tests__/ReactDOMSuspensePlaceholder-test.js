@@ -11,11 +11,13 @@
 
 let React;
 let ReactDOM;
+let findDOMNode;
+let ReactDOMClient;
 let Suspense;
-let ReactCache;
 let Scheduler;
-let TextResource;
 let act;
+let textCache;
+let assertLog;
 
 describe('ReactDOMSuspensePlaceholder', () => {
   let container;
@@ -24,85 +26,150 @@ describe('ReactDOMSuspensePlaceholder', () => {
     jest.resetModules();
     React = require('react');
     ReactDOM = require('react-dom');
-    ReactCache = require('react-cache');
+    ReactDOMClient = require('react-dom/client');
+    findDOMNode =
+      ReactDOM.__DOM_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE
+        .findDOMNode;
     Scheduler = require('scheduler');
-    act = require('jest-react').act;
+    act = require('internal-test-utils').act;
+    assertLog = require('internal-test-utils').assertLog;
     Suspense = React.Suspense;
     container = document.createElement('div');
     document.body.appendChild(container);
 
-    TextResource = ReactCache.unstable_createResource(
-      ([text, ms = 0]) => {
-        return new Promise((resolve, reject) =>
-          setTimeout(() => {
-            resolve(text);
-          }, ms),
-        );
-      },
-      ([text, ms]) => text,
-    );
+    textCache = new Map();
   });
 
   afterEach(() => {
     document.body.removeChild(container);
   });
 
-  function advanceTimers(ms) {
-    // Note: This advances Jest's virtual time but not React's. Use
-    // ReactNoop.expire for that.
-    if (typeof ms !== 'number') {
-      throw new Error('Must specify ms');
+  function resolveText(text) {
+    const record = textCache.get(text);
+    if (record === undefined) {
+      const newRecord = {
+        status: 'resolved',
+        value: text,
+      };
+      textCache.set(text, newRecord);
+    } else if (record.status === 'pending') {
+      const thenable = record.value;
+      record.status = 'resolved';
+      record.value = text;
+      thenable.pings.forEach(t => t());
     }
-    jest.advanceTimersByTime(ms);
-    // Wait until the end of the current tick
-    // We cannot use a timer since we're faking them
-    return Promise.resolve().then(() => {});
   }
 
-  function Text(props) {
-    return props.text;
+  function readText(text) {
+    const record = textCache.get(text);
+    if (record !== undefined) {
+      switch (record.status) {
+        case 'pending':
+          Scheduler.log(`Suspend! [${text}]`);
+          throw record.value;
+        case 'rejected':
+          throw record.value;
+        case 'resolved':
+          return record.value;
+      }
+    } else {
+      Scheduler.log(`Suspend! [${text}]`);
+      const thenable = {
+        pings: [],
+        then(resolve) {
+          if (newRecord.status === 'pending') {
+            thenable.pings.push(resolve);
+          } else {
+            Promise.resolve().then(() => resolve(newRecord.value));
+          }
+        },
+      };
+
+      const newRecord = {
+        status: 'pending',
+        value: thenable,
+      };
+      textCache.set(text, newRecord);
+
+      throw thenable;
+    }
   }
 
-  function AsyncText(props) {
-    const text = props.text;
-    TextResource.read([props.text, props.ms]);
+  function Text({text}) {
+    Scheduler.log(text);
+    return text;
+  }
+
+  function AsyncText({text}) {
+    readText(text);
+    Scheduler.log(text);
     return text;
   }
 
   it('hides and unhides timed out DOM elements', async () => {
-    const divs = [
-      React.createRef(null),
-      React.createRef(null),
-      React.createRef(null),
-    ];
-    function App() {
+    function App({text}) {
       return (
         <Suspense fallback={<Text text="Loading..." />}>
-          <div ref={divs[0]}>
+          <div>
             <Text text="A" />
           </div>
-          <div ref={divs[1]}>
-            <AsyncText ms={500} text="B" />
+          <div>
+            <AsyncText text={text} />
           </div>
-          <div style={{display: 'inline'}} ref={divs[2]}>
+          <div style={{display: 'inline'}}>
             <Text text="C" />
           </div>
         </Suspense>
       );
     }
-    ReactDOM.render(<App />, container);
-    expect(window.getComputedStyle(divs[0].current).display).toEqual('none');
-    expect(window.getComputedStyle(divs[1].current).display).toEqual('none');
-    expect(window.getComputedStyle(divs[2].current).display).toEqual('none');
+    // A concurrent root only shows the fallback on mount, so mount the content
+    // first and suspend it with an update.
+    resolveText('B');
+    const root = ReactDOMClient.createRoot(container);
+    await act(() => {
+      root.render(<App text="B" />);
+    });
+    // Refs are detached while hidden, so hold on to the DOM nodes.
+    const divs = Array.from(container.querySelectorAll('div'));
+    expect(divs.length).toBe(3);
+    expect(window.getComputedStyle(divs[0]).display).toEqual('block');
+    expect(window.getComputedStyle(divs[1]).display).toEqual('block');
+    expect(window.getComputedStyle(divs[2]).display).toEqual('inline');
+    assertLog(['A', 'B', 'C']);
 
-    await advanceTimers(500);
+    await act(() => {
+      root.render(<App text="B2" />);
+    });
+    // The same DOM nodes are hidden, not deleted.
+    container.querySelectorAll('div').forEach((div, i) => {
+      expect(div).toBe(divs[i]);
+    });
+    expect(window.getComputedStyle(divs[0]).display).toEqual('none');
+    expect(window.getComputedStyle(divs[1]).display).toEqual('none');
+    expect(window.getComputedStyle(divs[2]).display).toEqual('none');
+    expect(container.textContent).toEqual('ABCLoading...');
+    assertLog([
+      'A',
+      'Suspend! [B2]',
+      'Loading...',
+      // pre-warming
+      'A',
+      'Suspend! [B2]',
+      'C',
+    ]);
+    await act(() => {
+      resolveText('B2');
+    });
 
-    Scheduler.unstable_flushAll();
-
-    expect(window.getComputedStyle(divs[0].current).display).toEqual('block');
-    expect(window.getComputedStyle(divs[1].current).display).toEqual('block');
+    container.querySelectorAll('div').forEach((div, i) => {
+      expect(div).toBe(divs[i]);
+    });
+    expect(window.getComputedStyle(divs[0]).display).toEqual('block');
+    expect(window.getComputedStyle(divs[1]).display).toEqual('block');
     // This div's display was set with a prop.
-    expect(window.getComputedStyle(divs[2].current).display).toEqual('inline');
+    expect(window.getComputedStyle(divs[2]).display).toEqual('inline');
+    expect(container.textContent).toEqual('AB2C');
+    assertLog(['A', 'B2', 'C']);
   });
 
   it('hides and unhides timed out text nodes', async () => {
@@ -110,135 +177,35 @@ describe('ReactDOMSuspensePlaceholder', () => {
       return (
         <Suspense fallback={<Text text="Loading..." />}>
           <Text text="A" />
-          <AsyncText ms={500} text="B" />
+          <AsyncText text="B" />
           <Text text="C" />
         </Suspense>
       );
     }
-    ReactDOM.render(<App />, container);
+    const root = ReactDOMClient.createRoot(container);
+    await act(() => {
+      root.render(<App />);
+    });
+
     expect(container.textContent).toEqual('Loading...');
-
-    await advanceTimers(500);
-
-    Scheduler.unstable_flushAll();
-
+    assertLog([
+      'A',
+      'Suspend! [B]',
+      'Loading...',
+      // pre-warming
+      'A',
+      'Suspend! [B]',
+      'C',
+    ]);
+    await act(() => {
+      resolveText('B');
+    });
+    assertLog(['A', 'B', 'C']);
     expect(container.textContent).toEqual('ABC');
   });
 
-  it(
-    'outside concurrent mode, re-hides children if their display is updated ' +
-      'but the boundary is still showing the fallback',
-    async () => {
-      const {useState} = React;
-
-      let setIsVisible;
-      function Sibling({children}) {
-        const [isVisible, _setIsVisible] = useState(false);
-        setIsVisible = _setIsVisible;
-        return (
-          <span style={{display: isVisible ? 'inline' : 'none'}}>
-            {children}
-          </span>
-        );
-      }
-
-      function App() {
-        return (
-          <Suspense fallback={<Text text="Loading..." />}>
-            <Sibling>Sibling</Sibling>
-            <span>
-              <AsyncText ms={500} text="Async" />
-            </span>
-          </Suspense>
-        );
-      }
-
-      act(() => {
-        ReactDOM.render(<App />, container);
-      });
-      expect(container.innerHTML).toEqual(
-        '<span style="display: none;">Sibling</span><span style=' +
-          '"display: none;"></span>Loading...',
-      );
-
-      act(() => setIsVisible(true));
-      expect(container.innerHTML).toEqual(
-        '<span style="display: none;">Sibling</span><span style=' +
-          '"display: none;"></span>Loading...',
-      );
-
-      await advanceTimers(500);
-
-      Scheduler.unstable_flushAll();
-
-      expect(container.innerHTML).toEqual(
-        '<span style="display: inline;">Sibling</span><span style="">Async</span>',
-      );
-    },
-  );
-
-  // Regression test for https://github.com/facebook/react/issues/14188
-  it('can call findDOMNode() in a suspended component commit phase', async () => {
-    const log = [];
-    const Lazy = React.lazy(
-      () =>
-        new Promise(resolve =>
-          resolve({
-            default() {
-              return 'lazy';
-            },
-          }),
-        ),
-    );
-
-    class Child extends React.Component {
-      componentDidMount() {
-        log.push('cDM ' + this.props.id);
-        ReactDOM.findDOMNode(this);
-      }
-      componentDidUpdate() {
-        log.push('cDU ' + this.props.id);
-        ReactDOM.findDOMNode(this);
-      }
-      render() {
-        return 'child';
-      }
-    }
-
-    const buttonRef = React.createRef();
-    class App extends React.Component {
-      state = {
-        suspend: false,
-      };
-      handleClick = () => {
-        this.setState({suspend: true});
-      };
-      render() {
-        return (
-          <React.Suspense fallback="Loading">
-            <Child id="first" />
-            <button ref={buttonRef} onClick={this.handleClick}>
-              Suspend
-            </button>
-            <Child id="second" />
-            {this.state.suspend && <Lazy />}
-          </React.Suspense>
-        );
-      }
-    }
-
-    ReactDOM.render(<App />, container);
-
-    expect(log).toEqual(['cDM first', 'cDM second']);
-    log.length = 0;
-
-    buttonRef.current.dispatchEvent(new MouseEvent('click', {bubbles: true}));
-    await Lazy;
-    expect(log).toEqual(['cDU first', 'cDU second']);
-  });
-
-  // Regression test for https://github.com/facebook/react/issues/14188
-  it('can call findDOMNode() in a suspended component commit phase (#2)', () => {
+  // Regression test for https://github.com/react/react/issues/14188
+  it('can call legacy findDOMNode() in a suspended component commit phase (#2)', async () => {
     let suspendOnce = Promise.resolve();
     function Suspend() {
       if (suspendOnce) {
@@ -253,12 +220,12 @@ describe('ReactDOMSuspensePlaceholder', () => {
     class Child extends React.Component {
       componentDidMount() {
         log.push('cDM');
-        ReactDOM.findDOMNode(this);
+        findDOMNode(this);
       }
 
       componentDidUpdate() {
         log.push('cDU');
-        ReactDOM.findDOMNode(this);
+        findDOMNode(this);
       }
 
       render() {
@@ -275,9 +242,16 @@ describe('ReactDOMSuspensePlaceholder', () => {
       );
     }
 
-    ReactDOM.render(<App />, container);
+    const root = ReactDOMClient.createRoot(container);
+    await act(() => {
+      root.render(<App />);
+    });
+
     expect(log).toEqual(['cDM']);
-    ReactDOM.render(<App />, container);
+    await act(() => {
+      root.render(<App />);
+    });
+
     expect(log).toEqual(['cDM', 'cDU']);
   });
 });
