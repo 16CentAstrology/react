@@ -8,14 +8,10 @@
  */
 
 import * as React from 'react';
-import {
-  useCallback,
-  useContext,
-  unstable_useCacheRefresh as useCacheRefresh,
-} from 'react';
+import {useCallback, useContext, startTransition} from 'react';
 import ErrorBoundary from '../ErrorBoundary';
 import {TreeStateContext} from './TreeContext';
-import {clearCacheBecauseOfError} from '../../../inspectedElementCache';
+import {InspectedElementContext} from './InspectedElementContext';
 import styles from './InspectedElementErrorBoundary.css';
 
 type WrapperProps = {
@@ -27,17 +23,17 @@ export default function InspectedElementErrorBoundaryWrapper({
 }: WrapperProps): React.Node {
   // Key on the selected element ID so that changing the selected element automatically hides the boundary.
   // This seems best since an error inspecting one element isn't likely to be relevant to another element.
-  const {selectedElementID} = useContext(TreeStateContext);
+  const {inspectedElementID} = useContext(TreeStateContext);
 
-  const refresh = useCacheRefresh();
+  const {refresh} = useContext(InspectedElementContext);
   const handleDsmiss = useCallback(() => {
-    clearCacheBecauseOfError(refresh);
+    startTransition(refresh);
   }, [refresh]);
 
   return (
     <div className={styles.Wrapper}>
       <ErrorBoundary
-        key={selectedElementID}
+        key={inspectedElementID}
         canDismiss={true}
         onBeforeDismissCallback={handleDsmiss}>
         {children}

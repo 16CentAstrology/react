@@ -8,6 +8,7 @@
  */
 
 import * as React from 'react';
+import type {GitHubIssueMap} from './cache';
 import {Component, Suspense} from 'react';
 import Store from 'react-devtools-shared/src/devtools/store';
 import UnsupportedBridgeOperationView from './UnsupportedBridgeOperationView';
@@ -20,7 +21,7 @@ import UnsupportedBridgeOperationError from 'react-devtools-shared/src/Unsupport
 import TimeoutError from 'react-devtools-shared/src/errors/TimeoutError';
 import UserError from 'react-devtools-shared/src/errors/UserError';
 import UnknownHookError from 'react-devtools-shared/src/errors/UnknownHookError';
-import {logEvent} from 'react-devtools-shared/src/Logger';
+import {logErrorEvent} from 'react-devtools-shared/src/Logger';
 
 type Props = {
   children: React$Node,
@@ -55,10 +56,9 @@ const InitialState: State = {
 
 export default class ErrorBoundary extends Component<Props, State> {
   state: State = InitialState;
+  issueCache: GitHubIssueMap = new Map();
 
-  static getDerivedStateFromError(
-    error: any,
-  ): {
+  static getDerivedStateFromError(error: any): {
     callStack: string | null,
     errorMessage: string | null,
     hasError: boolean,
@@ -84,10 +84,7 @@ export default class ErrorBoundary extends Component<Props, State> {
       typeof error === 'object' &&
       error !== null &&
       typeof error.stack === 'string'
-        ? error.stack
-            .split('\n')
-            .slice(1)
-            .join('\n')
+        ? error.stack.split('\n').slice(1).join('\n')
         : null;
 
     return {
@@ -102,10 +99,9 @@ export default class ErrorBoundary extends Component<Props, State> {
   }
 
   componentDidCatch(error: any, {componentStack}: any) {
-    this._logError(error, componentStack);
-    this.setState({
-      componentStack,
-    });
+    // This is an error trown during render, not a Store error
+    logErrorEvent(error, componentStack);
+    this.setState({componentStack});
   }
 
   componentDidMount() {
@@ -161,7 +157,7 @@ export default class ErrorBoundary extends Component<Props, State> {
           <CaughtErrorView
             callStack={callStack}
             componentStack={componentStack}
-            errorMessage={errorMessage || 'Error occured in inspected element'}
+            errorMessage={errorMessage || 'Error occurred in inspected element'}
             info={
               <>
                 React DevTools encountered an error while trying to inspect the
@@ -198,6 +194,7 @@ export default class ErrorBoundary extends Component<Props, State> {
             errorMessage={errorMessage}>
             <Suspense fallback={<SearchingGitHubIssues />}>
               <SuspendingErrorView
+                issueCache={this.issueCache}
                 callStack={callStack}
                 componentStack={componentStack}
                 errorMessage={errorMessage}
@@ -211,18 +208,6 @@ export default class ErrorBoundary extends Component<Props, State> {
     return children;
   }
 
-  _logError: (error: any, componentStack: string | null) => void = (
-    error,
-    componentStack,
-  ) => {
-    logEvent({
-      event_name: 'error',
-      error_message: error.message ?? null,
-      error_stack: error.stack ?? null,
-      error_component_stack: componentStack ?? null,
-    });
-  };
-
   _dismissError: () => void = () => {
     const onBeforeDismissCallback = this.props.onBeforeDismissCallback;
     if (typeof onBeforeDismissCallback === 'function') {
@@ -234,7 +219,6 @@ export default class ErrorBoundary extends Component<Props, State> {
 
   _onStoreError: (error: Error) => void = error => {
     if (!this.state.hasError) {
-      this._logError(error, null);
       this.setState({
         ...ErrorBoundary.getDerivedStateFromError(error),
         canDismiss: true,

@@ -14,6 +14,7 @@ let Stream;
 let React;
 let ReactDOMFizzServer;
 let Suspense;
+let act;
 
 describe('ReactDOMFizzServerNode', () => {
   beforeEach(() => {
@@ -22,6 +23,7 @@ describe('ReactDOMFizzServerNode', () => {
     ReactDOMFizzServer = require('react-dom/server');
     Stream = require('stream');
     Suspense = React.Suspense;
+    act = require('internal-test-utils').act;
   });
 
   function getTestWritable() {
@@ -54,53 +56,100 @@ describe('ReactDOMFizzServerNode', () => {
     throw theInfinitePromise;
   }
 
-  it('should call renderToPipeableStream', () => {
+  async function readContentWeb(stream) {
+    const reader = stream.getReader();
+    let content = '';
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) {
+        return content;
+      }
+      content += Buffer.from(value).toString('utf8');
+    }
+  }
+
+  it('should call renderToPipeableStream', async () => {
     const {writable, output} = getTestWritable();
-    const {pipe} = ReactDOMFizzServer.renderToPipeableStream(
-      <div>hello world</div>,
-    );
-    pipe(writable);
-    jest.runAllTimers();
+    await act(() => {
+      const {pipe} = ReactDOMFizzServer.renderToPipeableStream(
+        <div>hello world</div>,
+      );
+      pipe(writable);
+    });
     expect(output.result).toMatchInlineSnapshot(`"<div>hello world</div>"`);
   });
 
-  it('should emit DOCTYPE at the root of the document', () => {
-    const {writable, output} = getTestWritable();
-    const {pipe} = ReactDOMFizzServer.renderToPipeableStream(
-      <html>
-        <body>hello world</body>
-      </html>,
+  it('should support web streams', async () => {
+    const stream = await act(() =>
+      ReactDOMFizzServer.renderToReadableStream(<div>hello world</div>),
     );
-    pipe(writable);
-    jest.runAllTimers();
+    const result = await readContentWeb(stream);
+    expect(result).toMatchInlineSnapshot(`"<div>hello world</div>"`);
+  });
+
+  it('flush fully if piping in on onShellReady', async () => {
+    const {writable, output} = getTestWritable();
+    await act(() => {
+      const {pipe} = ReactDOMFizzServer.renderToPipeableStream(
+        <div>hello world</div>,
+        {
+          onShellReady() {
+            pipe(writable);
+          },
+        },
+      );
+    });
+    expect(output.result).toMatchInlineSnapshot(`"<div>hello world</div>"`);
+  });
+
+  it('should emit DOCTYPE at the root of the document', async () => {
+    const {writable, output} = getTestWritable();
+    await act(() => {
+      const {pipe} = ReactDOMFizzServer.renderToPipeableStream(
+        <html>
+          <body>hello world</body>
+        </html>,
+      );
+      pipe(writable);
+    });
+    // with Float, we emit empty heads if they are elided when rendering <html>
+    if (gate(flags => flags.enableFizzBlockingRender)) {
+      expect(output.result).toMatchInlineSnapshot(
+        `"<!DOCTYPE html><html><head><link rel="expect" href="#_R_" blocking="render"/></head><body>hello world<template id="_R_"></template></body></html>"`,
+      );
+    } else {
+      expect(output.result).toMatchInlineSnapshot(
+        `"<!DOCTYPE html><html><head></head><body>hello world</body></html>"`,
+      );
+    }
+  });
+
+  it('should emit bootstrap script src at the end', async () => {
+    const {writable, output} = getTestWritable();
+    await act(() => {
+      const {pipe} = ReactDOMFizzServer.renderToPipeableStream(
+        <div>hello world</div>,
+        {
+          bootstrapScriptContent: 'INIT();',
+          bootstrapScripts: ['init.js'],
+          bootstrapModules: ['init.mjs'],
+        },
+      );
+      pipe(writable);
+    });
     expect(output.result).toMatchInlineSnapshot(
-      `"<!DOCTYPE html><html><body>hello world</body></html>"`,
+      `"<link rel="preload" as="script" fetchPriority="low" href="init.js"/><link rel="modulepreload" fetchPriority="low" href="init.mjs"/><div>hello world</div><script id="_R_">INIT();</script><script src="init.js" async=""></script><script type="module" src="init.mjs" async=""></script>"`,
     );
   });
 
-  it('should emit bootstrap script src at the end', () => {
+  it('should start writing after pipe', async () => {
     const {writable, output} = getTestWritable();
-    const {pipe} = ReactDOMFizzServer.renderToPipeableStream(
-      <div>hello world</div>,
-      {
-        bootstrapScriptContent: 'INIT();',
-        bootstrapScripts: ['init.js'],
-        bootstrapModules: ['init.mjs'],
-      },
-    );
-    pipe(writable);
-    jest.runAllTimers();
-    expect(output.result).toMatchInlineSnapshot(
-      `"<div>hello world</div><script>INIT();</script><script src=\\"init.js\\" async=\\"\\"></script><script type=\\"module\\" src=\\"init.mjs\\" async=\\"\\"></script>"`,
-    );
-  });
-
-  it('should start writing after pipe', () => {
-    const {writable, output} = getTestWritable();
-    const {pipe} = ReactDOMFizzServer.renderToPipeableStream(
-      <div>hello world</div>,
-    );
-    jest.runAllTimers();
+    let pipe;
+    await act(() => {
+      pipe = ReactDOMFizzServer.renderToPipeableStream(
+        <div>hello world</div>,
+      ).pipe;
+    });
     // First we write our header.
     output.result +=
       '<!doctype html><html><head><title>test</title><head><body>';
@@ -161,6 +210,8 @@ describe('ReactDOMFizzServerNode', () => {
   it('should error the stream when an error is thrown at the root', async () => {
     const reportedErrors = [];
     const reportedShellErrors = [];
+    let shellReadyCalls = 0;
+    let allReadyCalls = 0;
     const {writable, output, completed} = getTestWritable();
     const {pipe} = ReactDOMFizzServer.renderToPipeableStream(
       <div>
@@ -173,6 +224,12 @@ describe('ReactDOMFizzServerNode', () => {
         onShellError(x) {
           reportedShellErrors.push(x);
         },
+        onShellReady() {
+          shellReadyCalls++;
+        },
+        onAllReady() {
+          allReadyCalls++;
+        },
       },
     );
 
@@ -184,6 +241,39 @@ describe('ReactDOMFizzServerNode', () => {
     expect(output.error).toBe(theError);
     expect(output.result).toBe('');
     // This type of error is reported to the error callback too.
+    expect(reportedErrors).toEqual([theError]);
+    expect(reportedShellErrors).toEqual([theError]);
+    expect(shellReadyCalls).toBe(0);
+    expect(allReadyCalls).toBe(0);
+  });
+
+  it('should not report aborts after the shell has fatally errored', async () => {
+    const reportedErrors = [];
+    const reportedShellErrors = [];
+    const {abort} = ReactDOMFizzServer.renderToPipeableStream(
+      <div>
+        <Suspense fallback="Loading">
+          <InfiniteSuspend />
+        </Suspense>
+        <Throw />
+      </div>,
+      {
+        onError(x) {
+          reportedErrors.push(x);
+        },
+        onShellError(x) {
+          reportedShellErrors.push(x);
+        },
+      },
+    );
+
+    await jest.runAllTimers();
+
+    expect(reportedErrors).toEqual([theError]);
+    expect(reportedShellErrors).toEqual([theError]);
+
+    abort(new Error('too late'));
+
     expect(reportedErrors).toEqual([theError]);
     expect(reportedShellErrors).toEqual([theError]);
   });
@@ -214,16 +304,14 @@ describe('ReactDOMFizzServerNode', () => {
 
     expect(output.error).toBe(theError);
     expect(output.result).toBe('');
-    expect(reportedErrors).toEqual([
-      theError.message,
-      'The destination stream errored while writing data.',
-    ]);
+    expect(reportedErrors).toEqual([theError.message]);
     expect(reportedShellErrors).toEqual([theError]);
   });
 
   it('should not error the stream when an error is thrown inside suspense boundary', async () => {
     const reportedErrors = [];
     const reportedShellErrors = [];
+    let allReadyCalls = 0;
     const {writable, output, completed} = getTestWritable();
     const {pipe} = ReactDOMFizzServer.renderToPipeableStream(
       <div>
@@ -238,6 +326,9 @@ describe('ReactDOMFizzServerNode', () => {
         onShellError(x) {
           reportedShellErrors.push(x);
         },
+        onAllReady() {
+          allReadyCalls++;
+        },
       },
     );
     pipe(writable);
@@ -249,6 +340,9 @@ describe('ReactDOMFizzServerNode', () => {
     // While no error is reported to the stream, the error is reported to the callback.
     expect(reportedErrors).toEqual([theError]);
     expect(reportedShellErrors).toEqual([]);
+    // The shell stays valid, the boundary client-renders, and the render
+    // completes, so onAllReady fires. This is documented behavior.
+    expect(allReadyCalls).toBe(1);
   });
 
   it('should not attempt to render the fallback if the main content completes first', async () => {
@@ -280,29 +374,32 @@ describe('ReactDOMFizzServerNode', () => {
     let isCompleteCalls = 0;
     const errors = [];
     const {writable, output, completed} = getTestWritable();
-    const {pipe, abort} = ReactDOMFizzServer.renderToPipeableStream(
-      <div>
-        <Suspense fallback={<div>Loading</div>}>
-          <InfiniteSuspend />
-        </Suspense>
-      </div>,
-      {
-        onError(x) {
-          errors.push(x.message);
+    let abort;
+    await act(() => {
+      const pipeable = ReactDOMFizzServer.renderToPipeableStream(
+        <div>
+          <Suspense fallback={<div>Loading</div>}>
+            <InfiniteSuspend />
+          </Suspense>
+        </div>,
+        {
+          onError(x) {
+            errors.push(x.message);
+          },
+          onAllReady() {
+            isCompleteCalls++;
+          },
         },
-        onAllReady() {
-          isCompleteCalls++;
-        },
-      },
-    );
-    pipe(writable);
-
-    jest.runAllTimers();
+      );
+      pipeable.pipe(writable);
+      abort = pipeable.abort;
+    });
 
     expect(output.result).toContain('Loading');
     expect(isCompleteCalls).toBe(0);
 
     abort(new Error('uh oh'));
+    await jest.runAllTimers();
 
     await completed;
 
@@ -355,35 +452,78 @@ describe('ReactDOMFizzServerNode', () => {
     expect(isCompleteCalls).toBe(0);
   });
 
+  it('should report abort errors for every suspended task but fail the shell only once', async () => {
+    const promise = new Promise(() => {});
+    const rendered = [];
+    function Suspend({label}) {
+      rendered.push(label);
+      React.use(promise);
+      return null;
+    }
+
+    const errors = [];
+    const shellErrors = [];
+    const {abort} = ReactDOMFizzServer.renderToPipeableStream(
+      <>
+        <Suspense fallback="Loading...">
+          <Suspend label="boundary" />
+        </Suspense>
+        <Suspend label="root one" />
+        <Suspend label="root two" />
+      </>,
+      {
+        onError(error) {
+          errors.push(error.message);
+        },
+        onShellError(error) {
+          shellErrors.push(error);
+        },
+      },
+    );
+
+    await jest.runAllTimers();
+    expect(rendered).toEqual(['boundary', 'root one', 'root two']);
+
+    const reason = new Error('abort reason');
+    abort(reason);
+    await jest.runAllTimers();
+
+    expect(shellErrors).toEqual([reason]);
+    expect(errors).toEqual(['abort reason', 'abort reason', 'abort reason']);
+  });
+
   it('should be able to complete by abort when the fallback is also suspended', async () => {
     let isCompleteCalls = 0;
     const errors = [];
     const {writable, output, completed} = getTestWritable();
-    const {pipe, abort} = ReactDOMFizzServer.renderToPipeableStream(
-      <div>
-        <Suspense fallback="Loading">
-          <Suspense fallback={<InfiniteSuspend />}>
-            <InfiniteSuspend />
+    let abort;
+    await act(() => {
+      const pipeable = ReactDOMFizzServer.renderToPipeableStream(
+        <div>
+          <Suspense fallback="Loading">
+            <Suspense fallback={<InfiniteSuspend />}>
+              <InfiniteSuspend />
+            </Suspense>
           </Suspense>
-        </Suspense>
-      </div>,
-      {
-        onError(x) {
-          errors.push(x.message);
+        </div>,
+        {
+          onError(x) {
+            errors.push(x.message);
+          },
+          onAllReady() {
+            isCompleteCalls++;
+          },
         },
-        onAllReady() {
-          isCompleteCalls++;
-        },
-      },
-    );
-    pipe(writable);
-
-    jest.runAllTimers();
+      );
+      pipeable.pipe(writable);
+      abort = pipeable.abort;
+    });
 
     expect(output.result).toContain('Loading');
     expect(isCompleteCalls).toBe(0);
 
     abort();
+    await jest.runAllTimers();
 
     await completed;
 
@@ -427,15 +567,17 @@ describe('ReactDOMFizzServerNode', () => {
 
     const client = new DelayClient();
     const {writable, output, completed} = getTestWritable();
-    ReactDOMFizzServer.renderToPipeableStream(
-      <DelayContext.Provider value={client}>
-        <Suspense fallback="loading">
-          <Component />
-        </Suspense>
-      </DelayContext.Provider>,
-    ).pipe(writable);
-
-    jest.runAllTimers();
+    await act(() => {
+      ReactDOMFizzServer.renderToPipeableStream(
+        <DelayContext.Provider value={client}>
+          <div>
+            <Suspense fallback="loading">
+              <Component />
+            </Suspense>
+          </div>
+        </DelayContext.Provider>,
+      ).pipe(writable);
+    });
 
     expect(output.error).toBe(undefined);
     expect(output.result).toContain('loading');
@@ -480,29 +622,32 @@ describe('ReactDOMFizzServerNode', () => {
       output: output0,
       completed: completed0,
     } = getTestWritable();
-    ReactDOMFizzServer.renderToPipeableStream(
-      <DelayContext.Provider value={client0}>
-        <Suspense fallback="loading">
-          <Component />
-        </Suspense>
-      </DelayContext.Provider>,
-    ).pipe(writable0);
-
     const client1 = new DelayClient();
     const {
       writable: writable1,
       output: output1,
       completed: completed1,
     } = getTestWritable();
-    ReactDOMFizzServer.renderToPipeableStream(
-      <DelayContext.Provider value={client1}>
-        <Suspense fallback="loading">
-          <Component />
-        </Suspense>
-      </DelayContext.Provider>,
-    ).pipe(writable1);
-
-    jest.runAllTimers();
+    await act(() => {
+      ReactDOMFizzServer.renderToPipeableStream(
+        <DelayContext.Provider value={client0}>
+          <div>
+            <Suspense fallback="loading">
+              <Component />
+            </Suspense>
+          </div>
+        </DelayContext.Provider>,
+      ).pipe(writable0);
+      ReactDOMFizzServer.renderToPipeableStream(
+        <DelayContext.Provider value={client1}>
+          <div>
+            <Suspense fallback="loading">
+              <Component />
+            </Suspense>
+          </div>
+        </DelayContext.Provider>,
+      ).pipe(writable1);
+    });
 
     expect(output0.error).toBe(undefined);
     expect(output0.result).toContain('loading');
@@ -551,22 +696,22 @@ describe('ReactDOMFizzServerNode', () => {
 
     const client = new DelayClient();
     const {writable, output, completed} = getTestWritable();
-    ReactDOMFizzServer.renderToPipeableStream(
-      <>
-        <DelayContext.Provider value={client}>
-          <Suspense fallback="loading">
-            <Component />
-          </Suspense>
-        </DelayContext.Provider>
-        <DelayContext.Provider value={client}>
-          <Suspense fallback="loading">
-            <Component />
-          </Suspense>
-        </DelayContext.Provider>
-      </>,
-    ).pipe(writable);
-
-    jest.runAllTimers();
+    await act(() => {
+      ReactDOMFizzServer.renderToPipeableStream(
+        <div>
+          <DelayContext.Provider value={client}>
+            <Suspense fallback="loading">
+              <Component />
+            </Suspense>
+          </DelayContext.Provider>
+          <DelayContext.Provider value={client}>
+            <Suspense fallback="loading">
+              <Component />
+            </Suspense>
+          </DelayContext.Provider>
+        </div>,
+      ).pipe(writable);
+    });
 
     expect(output.error).toBe(undefined);
     expect(output.result).toContain('loading');
@@ -584,7 +729,7 @@ describe('ReactDOMFizzServerNode', () => {
     let isComplete = false;
     let rendered = false;
     const promise = new Promise(r => (resolve = r));
-    function Wait() {
+    function Wait({prop}) {
       if (!hasLoaded) {
         throw promise;
       }
@@ -621,11 +766,301 @@ describe('ReactDOMFizzServerNode', () => {
     resolve();
 
     await completed;
+    await jest.runAllTimers();
 
     expect(errors).toEqual([
       'The destination stream errored while writing data.',
     ]);
     expect(rendered).toBe(false);
     expect(isComplete).toBe(true);
+  });
+
+  // @gate !disableClientCache
+  it('shares a cached promise across siblings and retries, but not requests', async () => {
+    let calls = 0;
+    let release;
+    const gate = new Promise(resolve => (release = resolve));
+    const load = React.cache(async () => {
+      const id = ++calls;
+      await gate;
+      return id;
+    });
+    function Child() {
+      return <b>{React.use(load())}</b>;
+    }
+    function render() {
+      const stream = getTestWritable();
+      ReactDOMFizzServer.renderToPipeableStream(
+        <Suspense fallback="Loading">
+          <Child />
+          <Child />
+        </Suspense>,
+      ).pipe(stream.writable);
+      return stream;
+    }
+    const a = render();
+    const b = render();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(calls).toBe(2);
+    release();
+    await Promise.all([a.completed, b.completed]);
+    expect(a.output.result).toContain('<b>1</b><b>1</b>');
+    expect(b.output.result).toContain('<b>2</b><b>2</b>');
+    expect(calls).toBe(2);
+  });
+
+  it('does not leak across Edge requests after an await without async storage', async () => {
+    jest.resetModules();
+    const previous = global.AsyncLocalStorage;
+    global.AsyncLocalStorage = undefined;
+    try {
+      React = require('react');
+      const Edge = require('react-dom/server.edge');
+      // Without a DOM, headless renderers skip registering an outside-render
+      // cache, so calls after an await without async storage run uncached
+      // instead of sharing a process-wide cache across requests.
+      require('react-noop-renderer');
+      const {AsyncLocalStorage} = require('async_hooks');
+      const user = new AsyncLocalStorage();
+      const read = React.cache(() => user.getStore());
+      let release;
+      const gate = new Promise(resolve => (release = resolve));
+      const load = React.cache(async () => {
+        await gate;
+        return read();
+      });
+      const App = () => React.use(load());
+      const render = id =>
+        user.run(id, async () =>
+          readContentWeb(await Edge.renderToReadableStream(<App />)),
+        );
+      const results = Promise.all([render('A'), render('B')]);
+      await new Promise(resolve => setImmediate(resolve));
+      release();
+      expect(await results).toEqual(['A', 'B']);
+    } finally {
+      global.AsyncLocalStorage = previous;
+    }
+  });
+
+  // In build tests, Node and Edge are separate copies of Fizz sharing React.
+  // A nested Edge render must shadow the outer Node request rather than
+  // reading from it.
+  // @gate !disableClientCache
+  it('scopes cache calls after an await to the innermost nested render', async () => {
+    const previous = global.AsyncLocalStorage;
+    // Edge reuses Node's shared async context even without a global
+    // AsyncLocalStorage constructor.
+    global.AsyncLocalStorage = undefined;
+    try {
+      const innerRenderer = gate(flags => flags.source)
+        ? ReactDOMFizzServer
+        : require('react-dom/server.edge');
+      let count = 0;
+      const read = React.cache(() => ++count);
+      const inner = React.cache(async () => {
+        const before = read();
+        await 0;
+        return before + ':' + read();
+      });
+      const Inner = () => React.use(inner());
+      const outer = React.cache(async () => {
+        const before = read();
+        const stream = await innerRenderer.renderToReadableStream(<Inner />);
+        const html = await readContentWeb(stream);
+        return before + '/' + html + '/' + read();
+      });
+      const Outer = () => React.use(outer());
+      const result = await ReactDOMFizzServer.renderToReadableStream(<Outer />);
+      expect(await readContentWeb(result)).toBe('1/2:2/1');
+    } finally {
+      global.AsyncLocalStorage = previous;
+    }
+  });
+
+  // The source tests share a Fizz implementation. The builds load two.
+  it('does not inherit the pinging request when async storage loads late', async () => {
+    if (gate(flags => flags.source || flags.disableClientCache)) {
+      // Source tests cannot switch stream configs during an active render.
+      return;
+    }
+    jest.resetModules();
+    const previous = global.AsyncLocalStorage;
+    global.AsyncLocalStorage = undefined;
+    try {
+      React = require('react');
+      const Edge = require('react-dom/server.edge');
+      const listeners = [];
+      const gateThenable = {
+        then(resolve) {
+          listeners.push(resolve);
+        },
+      };
+      let calls = 0;
+      const read = React.cache(() => ++calls);
+      const load = React.cache(async () => {
+        const before = read();
+        await 0;
+        return before + ':' + read();
+      });
+      const First = () => {
+        read();
+        React.use(gateThenable);
+        return React.use(load());
+      };
+      const Second = () => {
+        const result = read();
+        gateThenable.status = 'fulfilled';
+        gateThenable.value = null;
+        listeners.forEach(resolve => resolve());
+        return result;
+      };
+      const first = Edge.renderToReadableStream(<First />);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(listeners.length).toBeGreaterThan(0);
+      const NodeServer = require('react-dom/server.node');
+      const second = await NodeServer.renderToReadableStream(<Second />);
+      expect(await readContentWeb(second)).toBe('2');
+      expect(await readContentWeb(await first)).toBe('1:1');
+    } finally {
+      global.AsyncLocalStorage = previous;
+    }
+  });
+
+  it('retries pinged work in the async context the request was created in', async () => {
+    const {AsyncLocalStorage} = require('async_hooks');
+    const storage = new AsyncLocalStorage();
+
+    // Unlike a native promise, a custom thenable calls its listeners in the
+    // context of whoever resolves it.
+    const listeners = [];
+    const thenable = {
+      then(resolve) {
+        listeners.push(resolve);
+      },
+    };
+
+    function Component() {
+      React.use(thenable);
+      return <span>{storage.getStore()}</span>;
+    }
+
+    const {writable, output, completed} = getTestWritable();
+    storage.run('request', () => {
+      const {pipe} = ReactDOMFizzServer.renderToPipeableStream(
+        <div>
+          <Suspense fallback="Loading">
+            <Component />
+          </Suspense>
+        </div>,
+      );
+      pipe(writable);
+    });
+
+    await new Promise(resolve => setImmediate(resolve));
+    expect(listeners.length).toBeGreaterThan(0);
+    storage.run('other', () => {
+      thenable.status = 'fulfilled';
+      thenable.value = undefined;
+      listeners.forEach(listener => listener());
+    });
+
+    await completed;
+    expect(output.error).toBe(undefined);
+    expect(output.result).toContain('<span>request</span>');
+    expect(output.result).not.toContain('other');
+  });
+
+  it('reports abort errors in the async context the request was created in', async () => {
+    const {AsyncLocalStorage} = require('async_hooks');
+    const storage = new AsyncLocalStorage();
+
+    const stores = [];
+    const {writable, completed} = getTestWritable();
+    let abort;
+    storage.run('request', () => {
+      const result = ReactDOMFizzServer.renderToPipeableStream(
+        <div>
+          <Suspense fallback="Loading">
+            <InfiniteSuspend />
+          </Suspense>
+        </div>,
+        {
+          onError() {
+            stores.push(storage.getStore());
+          },
+        },
+      );
+      abort = result.abort;
+      result.pipe(writable);
+    });
+
+    await new Promise(resolve => setImmediate(resolve));
+    storage.run('other', () => abort());
+
+    await completed;
+    expect(stores).toEqual(['request']);
+  });
+
+  it('retries pinged work in the async context the request was created in without AsyncLocalStorage.snapshot', async () => {
+    const {AsyncLocalStorage} = require('async_hooks');
+    const storage = new AsyncLocalStorage();
+
+    const listeners = [];
+    const thenable = {
+      then(resolve) {
+        listeners.push(resolve);
+      },
+    };
+
+    function Component() {
+      React.use(thenable);
+      return <span>{storage.getStore()}</span>;
+    }
+
+    const snapshot = AsyncLocalStorage.snapshot;
+    AsyncLocalStorage.snapshot = undefined;
+    try {
+      const {writable, output, completed} = getTestWritable();
+      storage.run('request', () => {
+        const {pipe} = ReactDOMFizzServer.renderToPipeableStream(
+          <div>
+            <Suspense fallback="Loading">
+              <Component />
+            </Suspense>
+          </div>,
+        );
+        pipe(writable);
+      });
+
+      await new Promise(resolve => setImmediate(resolve));
+      expect(listeners.length).toBeGreaterThan(0);
+      storage.run('other', () => {
+        thenable.status = 'fulfilled';
+        thenable.value = undefined;
+        listeners.forEach(listener => listener());
+      });
+
+      await completed;
+      expect(output.error).toBe(undefined);
+      expect(output.result).toContain('<span>request</span>');
+      expect(output.result).not.toContain('other');
+    } finally {
+      AsyncLocalStorage.snapshot = snapshot;
+    }
+  });
+
+  it('should encode multibyte characters correctly without nulls (#24985)', async () => {
+    const {writable, output} = getTestWritable();
+    await act(() => {
+      const {pipe} = ReactDOMFizzServer.renderToPipeableStream(
+        <div>{Array(700).fill('ののの')}</div>,
+      );
+      pipe(writable);
+    });
+    expect(output.result.indexOf('\u0000')).toBe(-1);
+    expect(output.result).toEqual(
+      '<div>' + Array(700).fill('ののの').join('<!-- -->') + '</div>',
+    );
   });
 });
